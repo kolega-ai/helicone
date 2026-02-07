@@ -59,6 +59,11 @@ interface CostQueryResult {
   avg_output_tokens: number;
 }
 
+interface ParameterizedQuery {
+  query: string;
+  params: (string | number)[];
+}
+
 export class ModelComparisonManager {
   constructor() {}
 
@@ -68,10 +73,9 @@ export class ModelComparisonManager {
     // Map over all models to get their info in parallel
     const modelResults = await Promise.all(
       modelsToCompare.map((model) => {
-        const formattedModelNames = `('${model.names.join("','")}')`;
         return this.getModelInfo(
           model.parent,
-          formattedModelNames,
+          model.names,
           model.provider
         );
       })
@@ -88,9 +92,19 @@ export class ModelComparisonManager {
     );
   }
 
+  private buildModelNameParams(
+    modelNames: string[],
+    startIndex: number
+  ): { placeholders: string; params: string[] } {
+    const placeholders = modelNames
+      .map((_, i) => `{val_${startIndex + i}:String}`)
+      .join(", ");
+    return { placeholders, params: [...modelNames] };
+  }
+
   private async getModelInfo(
     model: string,
-    formattedModelNames: string,
+    modelNames: string[],
     provider: string
   ): Promise<Result<Model, string>> {
     const normalizedProvider = provider.toUpperCase();
@@ -102,25 +116,20 @@ export class ModelComparisonManager {
       costResult,
       geoTtftResult,
     ] = await Promise.all([
-      clickhouseDb.dbQuery<ModelMetricsQueryResult>(
-        this.getModelMetricsQuery(formattedModelNames, normalizedProvider),
-        []
+      this.executeQuery<ModelMetricsQueryResult>(
+        this.getModelMetricsQuery(modelNames, normalizedProvider)
       ),
-      clickhouseDb.dbQuery<GeographicLatencyQueryResult>(
-        this.getGeographicLatencyQuery(formattedModelNames, normalizedProvider),
-        []
+      this.executeQuery<GeographicLatencyQueryResult>(
+        this.getGeographicLatencyQuery(modelNames, normalizedProvider)
       ),
-      clickhouseDb.dbQuery<TimeSeriesQueryResult>(
-        this.getTimeSeriesQuery(formattedModelNames, normalizedProvider),
-        []
+      this.executeQuery<TimeSeriesQueryResult>(
+        this.getTimeSeriesQuery(modelNames, normalizedProvider)
       ),
-      clickhouseDb.dbQuery<CostQueryResult>(
-        this.getCostQuery(formattedModelNames, normalizedProvider),
-        []
+      this.executeQuery<CostQueryResult>(
+        this.getCostQuery(modelNames, normalizedProvider)
       ),
-      clickhouseDb.dbQuery<GeographicTtftQueryResult>(
-        this.getGeographicTtftQuery(formattedModelNames, normalizedProvider),
-        []
+      this.executeQuery<GeographicTtftQueryResult>(
+        this.getGeographicTtftQuery(modelNames, normalizedProvider)
       ),
     ]);
 
@@ -209,15 +218,27 @@ export class ModelComparisonManager {
     });
   }
 
+  private async executeQuery<T>(
+    parameterizedQuery: ParameterizedQuery
+  ): Promise<Result<T[], string>> {
+    return clickhouseDb.dbQuery<T>(
+      parameterizedQuery.query,
+      parameterizedQuery.params
+    );
+  }
+
   private getModelMetricsQuery(
-    formattedModelNames: string,
+    modelNames: string[],
     provider: string
-  ): string {
-    return `
+  ): ParameterizedQuery {
+    const { placeholders, params } = this.buildModelNameParams(modelNames, 0);
+    const providerIndex = modelNames.length;
+    return {
+      query: `
       SELECT
         model,
         provider,
-        
+
         -- Latency stats
         avg(if(latency > 0 AND completion_tokens > 0, latency / completion_tokens * 1000, null)) as average_latency_per_1000_tokens,
         median(if(latency > 0 AND completion_tokens > 0, latency / completion_tokens * 1000, null)) as median_latency_per_1000_tokens,
@@ -227,7 +248,7 @@ export class ModelComparisonManager {
         quantile(0.95)(if(latency > 0 AND completion_tokens > 0, latency / completion_tokens * 1000, null)) as p95_latency_per_1000_tokens,
         quantile(0.99)(if(latency > 0 AND completion_tokens > 0, latency / completion_tokens * 1000, null)) as p99_latency_per_1000_tokens,
         countIf(latency > 0 AND completion_tokens > 0) as valid_latency_count,
-        
+
         -- TTFT stats
         avg(if(time_to_first_token > 0, time_to_first_token, null)) as average_ttft,
         median(if(time_to_first_token > 0, time_to_first_token, null)) as median_ttft,
@@ -246,22 +267,27 @@ export class ModelComparisonManager {
 
         -- Feedback counts
         countIf(has(scores, 'helicone-score-feedback')) as total_feedback,
-        coalesce(countIf(has(scores, 'helicone-score-feedback') AND scores['helicone-score-feedback'] = 1) / 
+        coalesce(countIf(has(scores, 'helicone-score-feedback') AND scores['helicone-score-feedback'] = 1) /
           nullIf(total_feedback, 0), 0) as positive_percentage,
-        coalesce(countIf(has(scores, 'helicone-score-feedback') AND scores['helicone-score-feedback'] = 0) / 
+        coalesce(countIf(has(scores, 'helicone-score-feedback') AND scores['helicone-score-feedback'] = 0) /
           nullIf(total_feedback, 0), 0) as negative_percentage
       FROM request_response_rmt
-      WHERE model IN ${formattedModelNames}
-        AND upper(provider) = '${provider}'
+      WHERE model IN (${placeholders})
+        AND upper(provider) = {val_${providerIndex}:String}
         AND request_created_at >= now() - INTERVAL 30 DAY
-      GROUP BY model, provider`;
+      GROUP BY model, provider`,
+      params: [...params, provider],
+    };
   }
 
   private getGeographicLatencyQuery(
-    formattedModelNames: string,
+    modelNames: string[],
     provider: string
-  ): string {
-    return `
+  ): ParameterizedQuery {
+    const { placeholders, params } = this.buildModelNameParams(modelNames, 0);
+    const providerIndex = modelNames.length;
+    return {
+      query: `
       SELECT
         country_code,
         avg(if(completion_tokens > 0, latency / completion_tokens * 1000, null)) as average_latency_per_1000_tokens,
@@ -273,36 +299,46 @@ export class ModelComparisonManager {
         quantile(0.99)(if(completion_tokens > 0, latency / completion_tokens * 1000, null)) as p99_latency_per_1000_tokens,
         median(if(completion_tokens > 0, (latency / completion_tokens) * 1000, null)) as median_latency_per_1000_tokens
       FROM request_response_rmt
-      WHERE model IN ${formattedModelNames}
-        AND upper(provider) = '${provider}'
+      WHERE model IN (${placeholders})
+        AND upper(provider) = {val_${providerIndex}:String}
         AND request_created_at >= now() - INTERVAL 30 DAY
         AND country_code != ''
         AND latency > 0
-      GROUP BY country_code`;
+      GROUP BY country_code`,
+      params: [...params, provider],
+    };
   }
 
   private getGeographicTtftQuery(
-    formattedModelNames: string,
+    modelNames: string[],
     provider: string
-  ): string {
-    return `
+  ): ParameterizedQuery {
+    const { placeholders, params } = this.buildModelNameParams(modelNames, 0);
+    const providerIndex = modelNames.length;
+    return {
+      query: `
       SELECT
         country_code,
         median(time_to_first_token) as median_ttft
       FROM request_response_rmt
-      WHERE model IN ${formattedModelNames}
-        AND upper(provider) = '${provider}'
+      WHERE model IN (${placeholders})
+        AND upper(provider) = {val_${providerIndex}:String}
         AND request_created_at >= now() - INTERVAL 30 DAY
         AND country_code != ''
         AND time_to_first_token > 0
-      GROUP BY country_code`;
+      GROUP BY country_code`,
+      params: [...params, provider],
+    };
   }
 
   private getTimeSeriesQuery(
-    formattedModelNames: string,
+    modelNames: string[],
     provider: string
-  ): string {
-    return `
+  ): ParameterizedQuery {
+    const { placeholders, params } = this.buildModelNameParams(modelNames, 0);
+    const providerIndex = modelNames.length;
+    return {
+      query: `
       WITH daily_stats AS (
         SELECT
           toStartOfInterval(request_created_at, INTERVAL 1 DAY) as timestamp,
@@ -312,8 +348,8 @@ export class ModelComparisonManager {
           countIf(status < 500) / count(*) as success_rate,
           countIf(status >= 500) / count(*) as error_rate
         FROM request_response_rmt
-        WHERE model IN ${formattedModelNames}
-          AND upper(provider) = '${provider}'
+        WHERE model IN (${placeholders})
+          AND upper(provider) = {val_${providerIndex}:String}
           AND request_created_at >= now() - INTERVAL 30 DAY
         GROUP BY timestamp
         HAVING total_requests >= 100
@@ -329,17 +365,27 @@ export class ModelComparisonManager {
       WITH FILL FROM
         toStartOfInterval(now() - INTERVAL 30 DAY, INTERVAL 1 DAY)
         TO toStartOfInterval(now(), INTERVAL 1 DAY)
-        STEP INTERVAL 1 DAY`;
+        STEP INTERVAL 1 DAY`,
+      params: [...params, provider],
+    };
   }
 
-  private getCostQuery(formattedModelNames: string, provider: string): string {
-    return `
+  private getCostQuery(
+    modelNames: string[],
+    provider: string
+  ): ParameterizedQuery {
+    const { placeholders, params } = this.buildModelNameParams(modelNames, 0);
+    const providerIndex = modelNames.length;
+    return {
+      query: `
       SELECT
         avg(prompt_tokens) as avg_input_tokens,
         avg(completion_tokens) as avg_output_tokens
       FROM request_response_rmt
-      WHERE model IN ${formattedModelNames}
-        AND upper(provider) = '${provider}'
-        AND request_created_at >= now() - INTERVAL 30 DAY`;
+      WHERE model IN (${placeholders})
+        AND upper(provider) = {val_${providerIndex}:String}
+        AND request_created_at >= now() - INTERVAL 30 DAY`,
+      params: [...params, provider],
+    };
   }
 }
